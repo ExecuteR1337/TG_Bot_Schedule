@@ -1,4 +1,25 @@
-# dir with pictures
-2b/
 # file with api
 api.json
+
+__pycache__/
+*.py[cod]
+*$py.class
+
+venv/
+.env/
+.venv/
+env/
+ENV/
+.env
+.env.*
+*.env
+
+.vscode/
+.DS_Store
+
+.pytest_cache/
+
+.ipynb_checkpoints/
+
+*.bak
+*.tmp
