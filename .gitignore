@@ -1,5 +1,7 @@
 # file with api
 api.json
+db.db
+logs/
 
 __pycache__/
 *.py[cod]

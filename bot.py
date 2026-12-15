@@ -1,16 +1,16 @@
-from apscheduler.schedulers.background import BackgroundScheduler #
-from datetime import datetime, timedelta #
-from icalendar import Calendar #
-from zoneinfo import ZoneInfo #
-from telebot import types #
-import threading #
-import sqlite3 #
-import telebot #
-import logging #
-import random #
-import json #
-import os #
-import re #
+from apscheduler.schedulers.background import BackgroundScheduler
+from datetime import datetime, timedelta
+from icalendar import Calendar
+from zoneinfo import ZoneInfo
+from telebot import types
+import threading
+import sqlite3
+import telebot
+import logging
+import random
+import json
+import os
+import re
 
 current_directory = os.path.dirname(os.path.abspath(__file__))
 db_file = os.path.join(current_directory, 'db.db')
@@ -20,8 +20,29 @@ log_file_path = os.path.join(logs_folder, 'bot.log')
 file_path = os.path.join(current_directory, "api.json")
 with open(file_path, "r") as f:data = json.load(f)
 bot_token = data["api"]
+admin_code = data.get("admin_code")
 bot = telebot.TeleBot(bot_token)
 conn = sqlite3.connect(db_file, check_same_thread=False)
+
+MONTHS = {1: "Jan",  2: "Feb",  3: "Mar",
+          4: "Apr",  5: "May",  6: "June",
+          7: "July", 8: "Aug",  9: "Sept",
+          10: "Oct", 11: "Nov", 12: "Dec"}
+
+# Lecture titles as they appear in the ORTUS .ics files, mapped to short English names
+LECTURES = {
+    "Lab.d. Matemātika 2, J.Janda": "Lab. Mathematics",
+    "Lab.d. Datu struktūras, P.Nidagundi": "Lab. Data Structures",
+    "Lekc. Lietojumprogrammatūras automatizēšanas rīki, P.Nidagundi": "Lect. Software Automation",
+    "Lekc. Matemātika 2, S.Christian": "Lect. Mathematics",
+    "Lekc, Lab.d. Ievads operāciju pētīšanā, J.Pekša": "Lect.|Lab. Operations Research",
+    "Lekc, Pr.d. Inovatīvu produktu izstrāde un uzņēmējdarbība, S.Petroviča-Kļaviņa, A.Ozols": "Lect.|Pr. Product Development",
+    "Pr.d. Matemātika 2, A.Levicka": "Pr. Mathematics",
+    "Lekc. Datu struktūras, A.Jurenoks, P.Nidagundi": "Lect. Data Structures",
+    "Lekc, Lab.d. Datu bāzu vadības sistēmas, M.Romanovska": "Lect.|Lab. Database Management",
+}
+
+HW_SUBJECTS = ['Data Structures', 'Database management', 'Mathematics', 'Operations Research', 'Product Development', 'Software Automation']
 
 logging.basicConfig(
     level=logging.WARNING,
@@ -39,7 +60,7 @@ class Main:
         self.cursor = self.conn.cursor()
 
         # Declaring variables and paths used throughout the code
-        self.photo_folder = os.path.join(self.current_directory, '2b')
+        self.photo_folder = os.path.join(self.current_directory, 'assets')
         self.menu_photo_path = os.path.join(self.photo_folder, 'menu.png')
         self.schedule1_photo_path = os.path.join(self.photo_folder, 'schedule1.png')
         self.schedule2_photo_path = os.path.join(self.photo_folder, 'schedule2.png')
@@ -54,7 +75,7 @@ class Main:
         self.last_photo_number = None
 
         # Calling the methods to start the bot
-        self.users_table_if_not_exists()
+        self.init_tables()
         self.glob_commands_handler()
         self.glob_callback_handler()
         try: self.bot.infinity_polling(timeout=10, long_polling_timeout=5)
@@ -62,10 +83,19 @@ class Main:
 
 ########################################
 
-    # Creating the table of users if it does not exist
-    def users_table_if_not_exists(self):
-            self.cursor.execute('''CREATE TABLE IF NOT EXISTS users (telegram_id INTEGER UNIQUE, choice INTEGER, username TEXT, timestamp TEXT, admin_status TEXT, notif_status TEXT)''')
-            self.conn.commit()
+    # Creating the tables if they do not exist, importing the bundled schedules on first start
+    def init_tables(self):
+        self.cursor.execute('''CREATE TABLE IF NOT EXISTS users (telegram_id INTEGER UNIQUE, choice INTEGER, username TEXT, timestamp TEXT, admin_status TEXT, notif_status TEXT)''')
+        for table_name in ['hw1', 'hw2']:
+            self.cursor.execute(f'''CREATE TABLE IF NOT EXISTS {table_name} (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT UNIQUE, hw_text TEXT, deadline TEXT)''')
+            for subject in HW_SUBJECTS:
+                self.cursor.execute(f"INSERT OR IGNORE INTO {table_name} (subject) VALUES (?)", (subject,))
+        self.conn.commit()
+        for ics_file in [self.ics_file1, self.ics_file2]:
+            table_name = f"schedule{os.path.basename(ics_file)[0]}"
+            self.cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table_name,))
+            if not self.cursor.fetchone() and os.path.exists(ics_file):
+                self.schedule_import_from_ics(ics_file)
 
     # General method of handling all commands
     def glob_commands_handler(self):
@@ -126,7 +156,7 @@ class Main:
             self.bot.register_next_step_handler(message, self.receive_ics_file)
 
         # Secret message for admin_status handler
-        @self.bot.message_handler(func=lambda message: message.text == "1337")
+        @self.bot.message_handler(func=lambda message: admin_code is not None and message.text == admin_code)
         def handle_admin_status(message):
             telegram_id = message.from_user.id
             self.bot.delete_message(chat_id=message.chat.id, message_id=message.message_id)
@@ -214,7 +244,6 @@ class Main:
 
                     # Passing the file path to the method, that will process it and sending affirmation to the user
                     self.schedule_import_from_ics(file_path)
-                    self.unique_latvian_names()
                     group_number = file_name[0]
                     self.bot.send_message(message.chat.id, f"The schedule for Your group #{group_number} is updated, Master!")
                 else:
@@ -316,26 +345,17 @@ class Main:
                 day_sch = int(day_sch)
                 month_num = int(month_num)
                 year_num = int(year_num)
-                months_base = {1: "Jan",  2: "Feb",  3: "Mar",
-                               4: "Apr",  5: "May",  6: "June",
-                               7: "July", 8: "Aug",  9: "Sept",
-                               10: "Oct", 11: "Nov", 12: "Dec"}
-                eng_lectures = {1: "Lab. Mathematics", 2: "Lab. Data Structures", 3: "Lect. Software Automation", 4: "Lect. Mathematics", 5: "Lect.|Lab. Operations Research", 
-                                6: "Lect.|Pr. Product Development", 7: "Pr. Mathematics", 8: "Lect. Data Structures", 9: "Lect.|Lab. Database Management"}
                 input_date = datetime(year_num, month_num, day_sch)
                 day_of_week = input_date.strftime("%a")
-                month_sch = months_base.get(month_num)
+                month_sch = MONTHS.get(month_num)
                 todays_date_for_sch = f"{day_sch} {month_sch}"
-                self.cursor.execute("SELECT id, lecture FROM 'unique_latvian_lectures'")
-                lecture_map = {row[1]: row[0] for row in self.cursor.fetchall()}
-                lesson_id = lecture_map.get(row[3], None)
-                english_lesson_name = eng_lectures.get(lesson_id)
+                english_lesson_name = LECTURES.get(row[3], row[3])
                 if row[0] == tempdate:
                     schedule_message += f"• <i>{english_lesson_name}\n({row[1]} - {row[2]}) ({row[4]})</i>\n\n" # Following lessons
                 else:
                     schedule_message += f"\n⚜️  <u><b>{day_of_week} ({todays_date_for_sch}):</b></u>\n\n• <i>{english_lesson_name}\n({row[1]} - {row[2]}) ({row[4]})</i>\n\n" # First lesson of the day
                     tempdate = row[0]
-            return schedule_message if schedule_message else "Unfortunately there is either error with database or no lessons found..."
+        return schedule_message if schedule_message else "Unfortunately there is either error with database or no lessons found..."
 
 ########################################
 
@@ -361,14 +381,6 @@ class Main:
 
     # If Admins Homework is chosen:
     def handle_admin_homework(self, call):
-        subjects_titles_for_hw = {1: 'Data Structures', 2: 'Database management', 3: 'Mathematics', 4: 'Operations Research', 5: 'Product Development', 6: 'Software Automation'}
-        for table_name in ['hw1', 'hw2']:
-            self.cursor.execute(f'''CREATE TABLE IF NOT EXISTS {table_name} (id INTEGER PRIMARY KEY AUTOINCREMENT, subject TEXT UNIQUE, hw_text TEXT, deadline TEXT)''')
-            self.conn.commit()
-            for subject in subjects_titles_for_hw.values():
-                self.cursor.execute(f"INSERT OR IGNORE INTO {table_name} (subject) VALUES (?)", (subject,))
-            self.conn.commit()
-
         # Initializing admin menu
         with open(self.admin_homework_photo_path, 'rb') as photo:
             media = types.InputMediaPhoto(photo, caption='Select the group you want to adjust:')
@@ -502,25 +514,6 @@ class Main:
         self.cursor.execute(f'ALTER TABLE {table_name}_temp RENAME TO {table_name}')
         self.conn.commit()
 
-    # Extracting the unique names of the lectures from the schedule
-    def unique_latvian_names(self):
-        cursor = self.conn.cursor()
-        cursor.execute("""CREATE TABLE IF NOT EXISTS "unique_latvian_lectures" (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                lecture TEXT UNIQUE)""")
-        self.conn.commit()
-        unique_titles = set()
-        cursor.execute("SELECT title FROM schedule1")
-        for row in cursor.fetchall():
-            unique_titles.add(row[0])
-        cursor.execute("SELECT title FROM schedule2")
-        for row in cursor.fetchall():
-            unique_titles.add(row[0])
-        for title in unique_titles:
-            cursor.execute("""INSERT OR IGNORE INTO "unique_latvian_lectures" (lecture) VALUES (?)""", (title,))
-        self.conn.commit()
-        cursor.close()
-
 ########################################
 
 class Notif:
@@ -531,7 +524,7 @@ class Notif:
         self.cursor = self.conn.cursor()
         self.scheduler = BackgroundScheduler(timezone=ZoneInfo("Europe/Riga"))
         self.current_directory = os.path.dirname(os.path.abspath(__file__))
-        self.photo_folder = os.path.join(self.current_directory, '2b')
+        self.photo_folder = os.path.join(self.current_directory, 'assets')
         self.notification_sch = os.path.join(self.photo_folder, 'notification_schedule.png')
         self.notification_hw = os.path.join(self.photo_folder, 'notification_homework.png')
 
@@ -583,6 +576,7 @@ class Notif:
         cursor = self.conn.cursor()
         table_sch = f'schedule{group}'
         today_date = datetime.now().strftime('%Y-%m-%d')
+        schedule_data = None
         try:
             cursor.execute(f"SELECT * FROM {table_sch} WHERE start_date = ?", (today_date,))
             schedule_data = cursor.fetchall()
@@ -590,29 +584,20 @@ class Notif:
             if "no such table" in str(e): return "The table seems missing... please update the schedule by /update_database, Master!"
             else: logging.exception(f"SCHEDULE NOTIFICATION DB ACCESS: {e}")
         if schedule_data:
-            months_base = {1: "Jan",  2: "Feb",  3: "Mar",
-                            4: "Apr",  5: "May",  6: "June",
-                            7: "July", 8: "Aug",  9: "Sept",
-                            10: "Oct", 11: "Nov", 12: "Dec"}
-            eng_lectures = {1: "Lab. Mathematics", 2: "Lab. Data Structures", 3: "Lect. Software Automation", 4: "Lect. Mathematics", 5: "Lect.|Lab. Operations Research", 
-                            6: "Lect.|Pr. Product Development", 7: "Pr. Mathematics", 8: "Lect. Data Structures", 9: "Lect.|Lab. Database Management"}
             schedule_message_notif = ""
             schedule_body_message = ""
             date_full = None
-            cursor.execute("SELECT id, lecture FROM 'unique_latvian_lectures'")
-            lecture_map = {row[1]: row[0] for row in cursor.fetchall()}
             for row in schedule_data:
                 date_str = row[0]
                 year_int, month_int, day_int = date_str.split('-')
                 day_int = int(day_int)
                 month_int = int(month_int)
                 year_int = int(year_int)
-                month_sch = months_base.get(month_int)
+                month_sch = MONTHS.get(month_int)
                 custom_date = datetime(year_int, month_int, day_int)
                 day_of_week = custom_date.strftime("%a")
                 todays_date_for_sch = f"{day_int} {month_sch}"
-                lesson_id = lecture_map.get(row[3], None)
-                english_lesson_name = eng_lectures.get(lesson_id, "Unknown Lesson")
+                english_lesson_name = LECTURES.get(row[3], row[3])
                 date_full = f'{day_of_week}/{todays_date_for_sch}'
                 schedule_body_message += f"\n• <i>{english_lesson_name}\n({row[1]} - {row[2]}) ({row[4]})</i>\n"
             schedule_message_notif += f'<b>Good Morning, Master...\nThis is your schedule for (<u>{date_full}</u>):\n<i>Please consider attending the lessons on time!</i></b>\n\n⚜️\n'
@@ -655,7 +640,6 @@ class Notif:
 ########################################
 
 if __name__ == "__main__":
-    notif_instance = None
     try:
         thread_one = threading.Thread(target=Main, args=(bot, conn))
         thread_two = threading.Thread(target=Notif, args=(bot, conn))
@@ -665,5 +649,4 @@ if __name__ == "__main__":
         thread_two.join()
     except Exception: logging.exception("THREADING PROBLEM: ")
     finally:
-        if notif_instance: notif_instance.shutdown()
         conn.close()
